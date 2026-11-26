@@ -24,6 +24,7 @@ https://trip.larkenterprise.com/docx/XzoNdb2FdowRLxxYM3ucmde0nQf
 修改历史：修改人    / 修改时间  / 主要改动说明
       1. hxy胡馨予 / 2026-10-16 / 创建 2027 全年预测作业全流程
       2. hxy胡馨予 / 2026-10-19 / 增加输出实绩与预测一体化表 adm_trn_ord_forecast_2027_combined_di (供ArtNova直连)
+      3. hxy胡馨予 / 2026-11-26 / 新增 is_incl_mtr (含港铁/不含港铁) 双口径独立训练与预测维度
 EOF
 ################################################################
 

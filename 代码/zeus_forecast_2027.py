@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-携程国内火车票 2027 全年业务预测 —— Zeus 生产调度脚本 (PySpark 版)
+携程国内火车票 2027 全年业务预测 —— Zeus 生产调度脚本 (PySpark 版 · 支持含港铁/不含港铁双口径)
 
 适用平台：Zeus 大数据调度平台 (zeus.ops.ctripcorp.com)
 作业类型：AI计算任务 / 其它shell (spark3)
@@ -9,9 +9,9 @@
 上游依赖：1450983 (cdm_dms_trn_ord_core_idx_sum_di 产出作业，通常 07:47 结束)
 
 数据表架构（全量中台化，无任何私有 tmp 库依赖）：
-  输入业务表：dms_traindb.cdm_dms_trn_ord_core_idx_sum_di
+  输入业务表：dms_traindb.cdm_dms_trn_ord_core_idx_sum_di (含 is_hk_order 字段：1=港铁，0=非港铁)
   输入维度表：dim_traindb.dim_trn_date_label_df (官方中台日历维表，动态取最新 MAX(d))
-  输出结果表：mplat_bi_traindb.adm_trn_forecast_2027_daily_df (中台商业分析正式表)
+  输出结果表：mplat_bi_traindb.adm_trn_forecast_2027_daily_df (含 is_incl_mtr 维度：'含港铁' / '不含港铁')
 """
 import sys
 from datetime import datetime, timedelta
@@ -25,6 +25,7 @@ SRC_BIZ_TABLE = "dms_traindb.cdm_dms_trn_ord_core_idx_sum_di"
 SRC_DIM_TABLE = "dim_traindb.dim_trn_date_label_df"
 
 LINES = ['纯买', '买得到', '纯抢']
+MTR_SCOPES = ['含港铁', '不含港铁']
 WIN = 28
 ALL_HOLS = ['元旦', '春节', '清明', '劳动', '端午', '中秋', '国庆']
 
@@ -42,10 +43,10 @@ TIER_OFFSETS = {
 # 12306 运力供给扩容下，三产线随时间推移（2026Q4 -> 2027Q4）的结构渐进迁移斜率
 TIME_DRIFT_MAP = {'纯买': +0.05, '买得到': -0.02, '纯抢': -0.10}
 
-UNIT_PROFIT_BASE = {
-    '纯买': 2.91,
-    '买得到': 3.56,
-    '纯抢': 8.03,
+# 含港铁(0+1) 与 不含港铁(仅0) 的 2026 新常态单票收益基准
+UNIT_PROFIT_BASE_MAP = {
+    '含港铁': {'纯买': 2.91, '买得到': 3.56, '纯抢': 8.03},
+    '不含港铁': {'纯买': 2.85, '买得到': 3.56, '纯抢': 7.98},
 }
 
 PREMIUM_CNY = {'纯买': 1.08, '买得到': 1.40, '纯抢': 1.35}
@@ -93,94 +94,18 @@ def featurize(df):
     return out
 
 
-def main():
-    spark = SparkSession.builder \
-        .appName("trn_forecast_2027_daily") \
-        .enableHiveSupport() \
-        .getOrCreate()
-
-    if len(sys.argv) > 1 and sys.argv[1]:
-        forecast_date = sys.argv[1]
-    else:
-        forecast_date = datetime.now().strftime('%Y-%m-%d')
-
-    yesterday = (datetime.strptime(forecast_date, '%Y-%m-%d') - timedelta(days=1)).strftime('%Y-%m-%d')
-    print(f"=== 火车票 2027 预测 Zeus 任务启动: forecast_date={forecast_date}, 历史截至={yesterday} ===")
-
-    dim_max_part = spark.sql(f"SELECT MAX(d) AS md FROM {SRC_DIM_TABLE}").collect()[0]['md']
-    print(f"使用中台时间维表: {SRC_DIM_TABLE} 最新分区 d='{dim_max_part}'")
-
-    sql_hist = f"""
-    SELECT
-      b.business_date AS date,
-      b.solution_business_type_cn AS line,
-      CAST(sum(b.agent_ticket_cnt) AS double) AS issued,
-      CAST(sum(b.refund_ticket_cnt) AS double) AS refund,
-      CAST(sum(b.net_agent_ticket_cnt) AS double) AS net,
-      CAST(sum(b.profit_amt) AS double) AS profit,
-      d.day_of_week AS dow,
-      d.is_weekend AS is_wknd,
-      d.holiday_name AS hol_name,
-      d.holiday_day_name AS hol_day_name,
-      d.holiday_day_index AS hol_idx,
-      d.booking_day_name AS bk_name,
-      d.booking_day_index AS bk_idx,
-      d.days_to_cny_eve AS d2cny
-    FROM {SRC_BIZ_TABLE} b
-    INNER JOIN {SRC_DIM_TABLE} d
-      ON b.business_date = d.date_solar
-    WHERE b.d BETWEEN '2025-01-01' AND '{yesterday}'
-      AND d.d = '{dim_max_part}'
-      AND b.partner_name = 'Ctrip.Train'
-      AND b.solution_business_type_cn IN ('纯买', '买得到', '纯抢')
-    GROUP BY
-      b.business_date,
-      b.solution_business_type_cn,
-      d.day_of_week,
-      d.is_weekend,
-      d.holiday_name,
-      d.holiday_day_name,
-      d.holiday_day_index,
-      d.booking_day_name,
-      d.booking_day_index,
-      d.days_to_cny_eve
-    """
-    df_h = spark.sql(sql_hist).toPandas()
-    df_h['dt'] = pd.to_datetime(df_h['date'])
-    df_h['refund_rate'] = df_h['refund'] / df_h['issued']
-    df_h = normalize_dim_calendar(df_h)
-
-    sql_fut = f"""
-    SELECT
-      date_solar AS date,
-      day_of_week AS dow,
-      is_weekend AS is_wknd,
-      holiday_name AS hol_name,
-      holiday_day_name AS hol_day_name,
-      holiday_day_index AS hol_idx,
-      booking_day_name AS bk_name,
-      booking_day_index AS bk_idx,
-      days_to_cny_eve AS d2cny
-    FROM {SRC_DIM_TABLE}
-    WHERE d = '{dim_max_part}'
-      AND date_solar BETWEEN '2026-10-15' AND '2027-12-31'
-    ORDER BY date_solar
-    """
-    df_f = spark.sql(sql_fut).toPandas()
-    df_f['dt'] = pd.to_datetime(df_f['date'])
-    df_f = normalize_dim_calendar(df_f)
-
+def run_scope_pipeline(df_h_scope, df_fut, mtr_scope):
+    """针对单个港铁口径 ('含港铁' 或 '不含港铁') 独立训练并预测"""
+    unit_profit_map = UNIT_PROFIT_BASE_MAP[mtr_scope]
     lines_res = []
     for line in LINES:
-        sub = df_h[df_h['line'] == line].sort_values('dt').copy()
+        sub = df_h_scope[df_h_scope['line'] == line].sort_values('dt').copy()
         is_norm = (sub['bk_idx'].fillna(0) == 0) & (sub['hol_idx'].fillna(0) == 0) & (sub['d2cny'].abs() > 20)
-        # 【核心优化：35天非假日滚动中位数基线，彻底消除节前单日抢票翘尾与长假对训练分母的污染】
         net_norm_only = sub['net'].copy()
         net_norm_only[~is_norm] = np.nan
         sub['base'] = net_norm_only.rolling(35, min_periods=5).median().shift(1).bfill().ffill()
         sub['ratio'] = sub['net'] / np.maximum(sub['base'], 1.0)
 
-        # 【V4.0 新增：直接出票量去噪中位数基线与比率，用于训练与净票同构的独立出票模型】
         iss_norm_only = sub['issued'].copy()
         iss_norm_only[~is_norm] = np.nan
         sub['iss_base'] = iss_norm_only.rolling(35, min_periods=5).median().shift(1).bfill().ffill()
@@ -192,13 +117,13 @@ def main():
         sub['up_base'] = up_norm_only.rolling(35, min_periods=5).median().shift(1).bfill().ffill()
         sub['up_ratio'] = np.clip(sub['unit_profit'] / np.maximum(sub['up_base'], 0.1), 0.65, 1.85)
         lines_res.append(sub)
+
     train_df = featurize(pd.concat(lines_res).sort_values(['dt', 'line']).reset_index(drop=True))
     train_df['year'] = train_df['dt'].dt.year
     train_df['is_peak'] = ((train_df['bk_idx_f'] > 0) | (train_df['hol_idx_f'] > 0) | (train_df['d2cny'].abs() <= 20)).astype(int)
 
     feats = ['dow', 'is_wknd', 'month', 'woy', 'doy', 'd2cny', 'bk_idx_f', 'hol_idx_f'] + \
             [f'is_bk_{h}' for h in ALL_HOLS] + [f'is_hol_{h}' for h in ALL_HOLS]
-    # 【V4.0 新增：退票率供需级联特征集，注入当日预测净票比与出票比，捕捉票量与退票率 r=0.872 的强内生耦合】
     rf_feats = feats + ['pred_ratio_feat', 'pred_iss_ratio_feat']
     up_feats = ['dow', 'is_wknd', 'month', 'sin_doy', 'cos_doy', 'sin_dow', 'cos_dow',
                 'd2cny', 'bk_idx_f', 'hol_idx_f'] + \
@@ -215,13 +140,11 @@ def main():
 
     for line in LINES:
         sub = train_df[train_df['line'] == line].sort_values('dt').copy()
-        # 【优化 3：180天半衰期指数样本权重，强化 2026 运力扩容后的新结构趋势】
         sample_w = 0.5 ** ((max_dt - sub['dt']).dt.days.values / 180.0)
         m_r = GradientBoostingRegressor(n_estimators=200, learning_rate=0.05, max_depth=4, random_state=42)
         m_r.fit(sub[feats], sub['ratio'], sample_weight=sample_w)
         ratio_models[line] = m_r
 
-        # 【V4.0 新增：独立出票量 Ratio GBDT 模型，斩断间接倒算公式的同向误差叠加】
         m_iss = GradientBoostingRegressor(n_estimators=200, learning_rate=0.05, max_depth=4, random_state=42)
         m_iss.fit(sub[feats], sub['iss_ratio'], sample_weight=sample_w)
         iss_models[line] = m_iss
@@ -229,14 +152,12 @@ def main():
         sub['pred_ratio_feat'] = m_r.predict(sub[feats])
         sub['pred_iss_ratio_feat'] = m_iss.predict(sub[feats])
 
-        # 【V4.0 升级：供需级联退票率 GBDT 模型】
         sub_rf = sub.dropna(subset=['refund_rate']).copy()
         w_rf = 0.5 ** ((max_dt - sub_rf['dt']).dt.days.values / 180.0)
         m_rf = GradientBoostingRegressor(n_estimators=200, learning_rate=0.05, max_depth=4, random_state=42)
         m_rf.fit(sub_rf[rf_feats], sub_rf['refund_rate'], sample_weight=w_rf)
         refund_models[line] = m_rf
 
-        # 【优化 1：单票收益 GBDT 供需联动连续动态回归模型】
         sub['pred_rf_feat'] = m_rf.predict(sub[rf_feats])
         sub_up = sub.dropna(subset=['up_ratio']).copy()
         w_up = 0.5 ** ((max_dt - sub_up['dt']).dt.days.values / 180.0)
@@ -244,7 +165,6 @@ def main():
         m_up.fit(sub_up[up_feats], sub_up['up_ratio'], sample_weight=w_up)
         up_models[line] = m_up
 
-        # 【优化 3：从数仓实绩动态自学习各产线在「高峰抢票态」与「日常平水态」的真实同比收缩率】
         l_comp = sub_comp[sub_comp['line'] == line]
         p25 = float(l_comp[(l_comp['year'] == 2025) & (l_comp['is_peak'] == 1)]['net'].mean())
         p26 = float(l_comp[(l_comp['year'] == 2026) & (l_comp['is_peak'] == 1)]['net'].mean())
@@ -260,7 +180,6 @@ def main():
             'time_drift': TIME_DRIFT_MAP[line],
         }
 
-        # 【优化 2 & V4.0 升级：假日峰值剥离 + 12天半衰期指数加权动态定标 (净票/出票/退票率/单收四维同步定标)】
         win_df = sub.iloc[-WIN:].copy()
         norm_mask = (win_df['bk_idx_f'] == 0) & (win_df['hol_idx_f'] == 0)
         norm_df = win_df[norm_mask]
@@ -287,14 +206,11 @@ def main():
         post_shock = sub[(sub['dt'] >= '2026-04-01') & (sub['dt'] <= '2026-09-30')]
         bases_2026[line] = float(post_shock['net'].sum() / max(m_r.predict(post_shock[feats]).sum(), 1.0))
         iss_bases_2026[line] = float(post_shock['issued'].sum() / max(m_iss.predict(post_shock[feats]).sum(), 1.0))
-        print(f"产线 [{line}] V4.0四维定标完成: {de_holiday_tag}, 净票水位={level_recent:.1f}, 出票水位={level_iss_recent:.1f}, 退票率校准={rf_scale:.3f}(近期退票率={act_rf_norm*100:.2f}%)")
+        print(f"口径 [{mtr_scope}] 产线 [{line}] V4.0四维定标完成: {de_holiday_tag}, 净票水位={level_recent:.1f}, 出票水位={level_iss_recent:.1f}, 退票率校准={rf_scale:.3f}(近期退票率={act_rf_norm*100:.2f}%)")
 
-    df_fut = featurize(df_f)
-    # 从中台维表 dim_trn_date_label_df 自动识别 2027 年放假天数为 1 天的单日假（如端午、中秋）
     hol_27_max = df_fut[(df_fut['dt'].dt.year == 2027) & (df_fut['hol_grp'] != '无')].groupby('hol_grp')['hol_idx_f'].max()
     single_day_hols_2027 = list(hol_27_max[hol_27_max == 1].index)
-    print(f"从中台维表自动识别 2027 单日假(放假1天): {single_day_hols_2027}")
-    all_preds = []
+    scope_preds = []
 
     for tier in ['中性', '保守', '悲观']:
         tier_dfs = []
@@ -303,7 +219,6 @@ def main():
             pred_ratio = ratio_models[line].predict(df[feats]).copy()
             pred_iss_ratio = iss_models[line].predict(df[feats]).copy()
 
-            # 【2027 官方节假日脉冲修正：对维表中放假天数为1天的节日(端午/中秋)，按产线衰减中长途与抢票超额脉冲】
             m_1d_hol = (df['dt'].dt.year == 2027) & (
                 df['bk_hol'].isin(single_day_hols_2027) | df['hol_grp'].isin(single_day_hols_2027)
             )
@@ -316,16 +231,14 @@ def main():
             df['pred_ratio_feat'] = pred_ratio
             df['pred_iss_ratio_feat'] = pred_iss_ratio
 
-            # 【V4.0 退票率预测：近期平水退票率定标 (0~30天) 平滑过渡至长期稳态 (30~90天)】
             raw_pred_rf = refund_models[line].predict(df[rf_feats])
             rf_scale_recent = recent_rf_scales[line]
 
             level_recent = recent_levels[line]
             level_iss_recent = recent_iss_levels[line]
             up_level_recent = recent_up_levels[line]
-            unit_target = UNIT_PROFIT_BASE[line]
+            unit_target = unit_profit_map[line]
 
-            # 【三维动态 TIERS 引擎：滚动自校准 × 时间渐进迁移 prog(t) × 当日供需紧张度 tau(t)】
             r_span = max(pred_ratio.max() - pred_ratio.min(), 1e-4)
             rf_span = max(raw_pred_rf.max() - raw_pred_rf.min(), 1e-4)
             tau = np.clip(0.5 * (pred_ratio - pred_ratio.min()) / r_span + 0.5 * (raw_pred_rf - raw_pred_rf.min()) / rf_span, 0.0, 1.0)
@@ -367,14 +280,12 @@ def main():
             pred_net = levels * pred_ratio
             pred_rf_cal = np.clip(raw_pred_rf * rf_scales, 0.05, 0.50)
 
-            # 【V4.0 核心：直接出票模型 pred_iss_dir 与校准退票率倒算模型 pred_iss_inv 双轨等权融合，斩断同向误差放大】
             pred_iss_inv = pred_net / (1.0 - pred_rf_cal)
             pred_iss_dir = iss_levels * pred_iss_ratio
             pred_issued = np.maximum(0.5 * pred_iss_dir + 0.5 * pred_iss_inv, pred_net * 1.05)
             pred_refund = pred_issued - pred_net
             pred_rf = np.clip(pred_refund / np.maximum(pred_issued, 1.0), 0.05, 0.50)
 
-            # 【优化 1 (升级版)：GBDT 连续动态单收预测 + 监管平滑包络约束】
             df['pred_ratio_feat'] = pred_ratio
             df['pred_rf_feat'] = pred_rf
             raw_up_ratio = up_models[line].predict(df[up_feats]).copy()
@@ -385,7 +296,6 @@ def main():
             norm_ratio_mean = float(raw_up_ratio[fut_norm_mask].mean()) if fut_norm_mask.any() else 1.0
             up_level_target = unit_target / max(norm_ratio_mean, 0.1)
 
-            # 对春运及小长假峰值施加平滑比例压缩包络，既严格满足监管上限，又100%保留每日自然爬坡回落波形
             cny_mask = (df['d2cny'].abs() <= 25) | (df['bk_hol'] == '春节') | (df['hol_grp'] == '春节')
             hol_mask = (~cny_mask) & ((df['bk_idx_f'] > 0) | (df['hol_idx_f'] > 0))
 
@@ -414,6 +324,7 @@ def main():
 
             df['tier'] = tier
             df['line'] = line
+            df['is_incl_mtr'] = mtr_scope
             df['pred_net_cnt'] = pred_net
             df['pred_issued_cnt'] = pred_issued
             df['pred_refund_cnt'] = pred_refund
@@ -428,24 +339,127 @@ def main():
         agg_tot = cat_df.groupby('dt')[sum_cols].sum().reset_index()
         agg_tot['tier'] = tier
         agg_tot['line'] = '合计'
+        agg_tot['is_incl_mtr'] = mtr_scope
         agg_tot['date'] = agg_tot['dt'].dt.strftime('%Y-%m-%d')
         agg_tot['pred_refund_rate'] = agg_tot['pred_refund_cnt'] / agg_tot['pred_issued_cnt']
         agg_tot['pred_unit_profit'] = agg_tot['pred_profit'] / agg_tot['pred_net_cnt']
         lt_map = dict(zip(tier_dfs[0]['date'], tier_dfs[0]['level_type']))
         agg_tot['level_type'] = agg_tot['date'].map(lt_map)
         full_tier = pd.concat([cat_df, agg_tot], ignore_index=True)
-        all_preds.append(full_tier)
+        scope_preds.append(full_tier)
 
-    final_df = pd.concat(all_preds, ignore_index=True)
+    return pd.concat(scope_preds, ignore_index=True)
+
+
+def main():
+    spark = SparkSession.builder \
+        .appName("trn_forecast_2027_daily") \
+        .enableHiveSupport() \
+        .getOrCreate()
+
+    if len(sys.argv) > 1 and sys.argv[1]:
+        forecast_date = sys.argv[1]
+    else:
+        forecast_date = datetime.now().strftime('%Y-%m-%d')
+
+    yesterday = (datetime.strptime(forecast_date, '%Y-%m-%d') - timedelta(days=1)).strftime('%Y-%m-%d')
+    print(f"=== 火车票 2027 预测 Zeus 任务启动: forecast_date={forecast_date}, 历史截至={yesterday} ===")
+
+    dim_max_part = spark.sql(f"SELECT MAX(d) AS md FROM {SRC_DIM_TABLE}").collect()[0]['md']
+    print(f"使用中台时间维表: {SRC_DIM_TABLE} 最新分区 d='{dim_max_part}'")
+
+    # 一次扫描拉取全量(0+1)与非港铁(0)两套口径聚合历史数据
+    sql_hist = f"""
+    SELECT
+      b.business_date AS date,
+      b.solution_business_type_cn AS line,
+      CAST(sum(b.agent_ticket_cnt) AS double) AS issued_all,
+      CAST(sum(b.refund_ticket_cnt) AS double) AS refund_all,
+      CAST(sum(b.net_agent_ticket_cnt) AS double) AS net_all,
+      CAST(sum(b.profit_amt) AS double) AS profit_all,
+      CAST(sum(if(coalesce(b.is_hk_order, 0) = 0, b.agent_ticket_cnt, 0)) AS double) AS issued_no_hk,
+      CAST(sum(if(coalesce(b.is_hk_order, 0) = 0, b.refund_ticket_cnt, 0)) AS double) AS refund_no_hk,
+      CAST(sum(if(coalesce(b.is_hk_order, 0) = 0, b.net_agent_ticket_cnt, 0)) AS double) AS net_no_hk,
+      CAST(sum(if(coalesce(b.is_hk_order, 0) = 0, b.profit_amt, 0)) AS double) AS profit_no_hk,
+      d.day_of_week AS dow,
+      d.is_weekend AS is_wknd,
+      d.holiday_name AS hol_name,
+      d.holiday_day_name AS hol_day_name,
+      d.holiday_day_index AS hol_idx,
+      d.booking_day_name AS bk_name,
+      d.booking_day_index AS bk_idx,
+      d.days_to_cny_eve AS d2cny
+    FROM {SRC_BIZ_TABLE} b
+    INNER JOIN {SRC_DIM_TABLE} d
+      ON b.business_date = d.date_solar
+    WHERE b.d BETWEEN '2025-01-01' AND '{yesterday}'
+      AND d.d = '{dim_max_part}'
+      AND b.partner_name = 'Ctrip.Train'
+      AND b.solution_business_type_cn IN ('纯买', '买得到', '纯抢')
+    GROUP BY
+      b.business_date,
+      b.solution_business_type_cn,
+      d.day_of_week,
+      d.is_weekend,
+      d.holiday_name,
+      d.holiday_day_name,
+      d.holiday_day_index,
+      d.booking_day_name,
+      d.booking_day_index,
+      d.days_to_cny_eve
+    """
+    df_h_raw = spark.sql(sql_hist).toPandas()
+    df_h_raw['dt'] = pd.to_datetime(df_h_raw['date'])
+    df_h_raw = normalize_dim_calendar(df_h_raw)
+
+    sql_fut = f"""
+    SELECT
+      date_solar AS date,
+      day_of_week AS dow,
+      is_weekend AS is_wknd,
+      holiday_name AS hol_name,
+      holiday_day_name AS hol_day_name,
+      holiday_day_index AS hol_idx,
+      booking_day_name AS bk_name,
+      booking_day_index AS bk_idx,
+      days_to_cny_eve AS d2cny
+    FROM {SRC_DIM_TABLE}
+    WHERE d = '{dim_max_part}'
+      AND date_solar BETWEEN '2026-10-15' AND '2027-12-31'
+    ORDER BY date_solar
+    """
+    df_f = spark.sql(sql_fut).toPandas()
+    df_f['dt'] = pd.to_datetime(df_f['date'])
+    df_f = normalize_dim_calendar(df_f)
+    df_fut = featurize(df_f)
+
+    all_scope_dfs = []
+    for mtr_scope in MTR_SCOPES:
+        df_h = df_h_raw.copy()
+        if mtr_scope == '含港铁':
+            df_h['issued'] = df_h['issued_all']
+            df_h['refund'] = df_h['refund_all']
+            df_h['net'] = df_h['net_all']
+            df_h['profit'] = df_h['profit_all']
+        else:
+            df_h['issued'] = df_h['issued_no_hk']
+            df_h['refund'] = df_h['refund_no_hk']
+            df_h['net'] = df_h['net_no_hk']
+            df_h['profit'] = df_h['profit_no_hk']
+        df_h['refund_rate'] = df_h['refund'] / np.maximum(df_h['issued'], 1.0)
+        scope_df = run_scope_pipeline(df_h, df_fut, mtr_scope)
+        all_scope_dfs.append(scope_df)
+
+    final_df = pd.concat(all_scope_dfs, ignore_index=True)
     final_df['forecast_date'] = forecast_date
     final_df['target_date'] = final_df['date']
 
     res_cols = ['forecast_date', 'target_date', 'tier', 'line',
                 'pred_net_cnt', 'pred_issued_cnt', 'pred_refund_cnt',
-                'pred_refund_rate', 'pred_unit_profit', 'pred_profit', 'level_type']
+                'pred_refund_rate', 'pred_unit_profit', 'pred_profit',
+                'level_type', 'is_incl_mtr']
     out_df = final_df[res_cols].copy()
 
-    # 6. 转为 Spark DataFrame 原生写入中台预测正式表 (纯 DML，避免触发平台 DDLHook 限制)
     spark_out = spark.createDataFrame(out_df)
     spark_out.createOrReplaceTempView("tmp_forecast_view")
     spark.sql(f"""
@@ -453,7 +467,8 @@ def main():
     SELECT
       forecast_date, target_date, tier, line,
       pred_net_cnt, pred_issued_cnt, pred_refund_cnt,
-      pred_refund_rate, pred_unit_profit, pred_profit, level_type
+      pred_refund_rate, pred_unit_profit, pred_profit,
+      level_type, is_incl_mtr
     FROM tmp_forecast_view
     """)
     print(f"=== 成功写入中台目标表 {TARGET_TABLE} 分区 d='{forecast_date}'，行数: {len(out_df)} ===")
